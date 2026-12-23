@@ -20,6 +20,10 @@ SCENARIOS = ("ssp126", "ssp245", "ssp370", "ssp585", "PI")
 DECIMALS = {"tas": 2, "pr": 4}
 
 
+# Read only the requested cell. By default, the library loads and keeps the maps of all time steps,
+# which is slower and needs more than 500 MB per process.
+netCDF4.set_chunk_cache(size=1000)
+
 # Files stay open until the process ends. Do not limit the size of this cache: on Linux, the
 # netCDF library crashes the process when Python itself closes a file that is no longer used.
 open_files = {}

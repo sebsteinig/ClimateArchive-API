@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from conftest import CMIP_LAT, CMIP_LON, HADCM3_LAT, HADCM3_LON, MODELS, cmip_field, hadcm3_field, write
 
+import get_model_data
 from pack_bridge_data import FIELDS, pack
 
 # Greenwich from both sides, the poles, the date line and places between grid cells
@@ -81,6 +82,14 @@ def test_packing_stops_when_a_grid_differs(tmp_path):
         pack([tmp_path / "aaaaa", tmp_path / "bbbbb"], tmp_path / "packed.nc")
 
     assert not (tmp_path / "packed.nc").exists()
+
+
+def test_open_files_need_little_memory(client):
+    # with the default of 16 MB or more for each variable, the workers ran out of memory
+    client.post("/get_ts_data_cmip", json={"model_id": "PI", "location": [17, -6], "variable": "tas", "frequency": "mm"})
+
+    for file in get_model_data.open_files.values():
+        assert file["tas"].get_var_chunk_cache()[0] <= 100_000
 
 
 @pytest.mark.parametrize("missing", [2e20, np.nan])
