@@ -9,7 +9,7 @@ services:
     container_name: climate-archive-api
     restart: unless-stopped
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     volumes:
       - /path/to/data:/data  # Replace with actual path to your climate data
     environment:

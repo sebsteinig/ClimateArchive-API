@@ -3,8 +3,8 @@
 # API Monitor Script
 # This script checks the health of the Climate Archive API and restarts it if needed
 
-LOG_FILE="/home/ubuntu/api_monitor.log"
-DEPLOY_SCRIPT="/home/ubuntu/scripts/deploy_api.sh"
+LOG_FILE="${LOG_FILE:-/home/ubuntu/api_monitor.log}"
+CONTAINER_NAME="climate-archive-api"
 API_URL="http://localhost:4000/health"
 MAX_RETRIES=3
 
@@ -44,18 +44,17 @@ for i in $(seq 1 $MAX_RETRIES); do
 done
 
 # If we get here, the API is not responding after multiple attempts
-log_message "API is not responding after $MAX_RETRIES attempts. Running deployment script..."
+log_message "API is not responding after $MAX_RETRIES attempts. Restarting the container..."
 
-# Run the deployment script - use sudo if we're not already root
+# Restart the deployed version. Pulling an image here could change the version unnoticed.
+# Use sudo if we're not already root
 if [ "$(id -u)" -ne 0 ]; then
-  log_message "Running deployment script with sudo"
-  sudo bash "$DEPLOY_SCRIPT" >> "$LOG_FILE" 2>&1
+  sudo docker restart "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1
 else
-  log_message "Running deployment script"
-  bash "$DEPLOY_SCRIPT" >> "$LOG_FILE" 2>&1
+  docker restart "$CONTAINER_NAME" >> "$LOG_FILE" 2>&1
 fi
 
-# Check if deployment was successful
+# Check if the restart was successful
 sleep 30
 final_check=$(curl -s -o /dev/null -w "%{http_code}" $API_URL)
 if [[ $final_check == "200" ]]; then

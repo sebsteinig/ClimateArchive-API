@@ -1,59 +1,30 @@
 #!/bin/bash
 
-# Set the image name
-IMAGE_NAME="sebsteinig/climatearchive-api:latest"
+# Usage: ./deploy_api.sh <version>
+# <version> is an image tag, normally the short commit hash of the build.
+if [ -z "$1" ]; then
+  echo "Usage: $0 <version>" >&2
+  exit 1
+fi
+
+IMAGE_NAME="sebsteinig/climatearchive-api:$1"
 
 # Directory where model data is stored
 LOCAL_DATA_DIR="/home/ubuntu/model_data"
 
-# Create a temporary docker-compose file with the correct path
-cat > docker-compose.temp.yml << EOL
-version: '3.8'
-
-services:
-  climate-api:
-    image: ${IMAGE_NAME}
-    container_name: climate-archive-api
-    restart: always
-    ports:
-      - "4000:4000"
-    volumes:
-      - ${LOCAL_DATA_DIR}:/data
-    environment:
-      - NETCDF_CACHE_SIZE=200
-      - NETCDF_CACHE_TTL=2592000
-      - API_DEBUG=false
-    deploy:
-      resources:
-        limits:
-          memory: 6G
-        reservations:
-          memory: 2G
-      restart_policy:
-        condition: any
-        delay: 5s
-        max_attempts: 3
-        window: 120s
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:4000/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-EOL
+# Pull first, so the running API is only replaced if the new version exists
+echo "Pulling ${IMAGE_NAME}..."
+sudo docker pull ${IMAGE_NAME} || exit 1
 
 echo "Stopping any existing containers..."
 sudo docker stop climate-archive-api || true
 echo "Removing any existing containers..."
 sudo docker rm climate-archive-api || true
 
-echo "Pulling the latest image..."
-sudo docker pull ${IMAGE_NAME}
-
 echo "Starting the container..."
 sudo docker run -d --name climate-archive-api \
   --restart always \
-  -p 4000:4000 \
+  -p 127.0.0.1:4000:4000 \
   -v "${LOCAL_DATA_DIR}:/data" \
   -e NETCDF_CACHE_SIZE=200 \
   -e NETCDF_CACHE_TTL=2592000 \
@@ -66,9 +37,6 @@ sudo docker run -d --name climate-archive-api \
   --health-retries=3 \
   --health-start-period=10s \
   ${IMAGE_NAME}
-
-echo "Cleaning up temporary files..."
-rm docker-compose.temp.yml
 
 echo "Deployment complete. Container is running in the background."
 echo "To view logs: sudo docker logs -f climate-archive-api"

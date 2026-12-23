@@ -31,6 +31,7 @@ jobs:
         else
           echo "BRANCH_NAME=${GITHUB_REF#refs/heads/}" >> $GITHUB_ENV
         fi
+        echo "COMMIT=$(git rev-parse --short=7 HEAD)" >> $GITHUB_ENV
         
     - name: Log in to DockerHub
       uses: docker/login-action@v1
@@ -45,4 +46,5 @@ jobs:
         push: true
         tags: |
           sebsteinig/climatearchive-api:latest
+          sebsteinig/climatearchive-api:${{ env.COMMIT }}
           sebsteinig/climatearchive-api:${{ env.BRANCH_NAME }}
