@@ -75,6 +75,5 @@ def client(data_dir, monkeypatch):
     from app import app
 
     monkeypatch.setattr(get_model_data, "DATA_DIR", data_dir)
-    get_model_data.open_file.cache_clear()
     yield app.test_client()
-    get_model_data.open_file.cache_clear()
+    get_model_data.close_files()
