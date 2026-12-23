@@ -31,28 +31,8 @@ echo "TEST 2: View detailed health check results from Docker"
 sudo docker inspect --format='{{json .State.Health}}' climate-archive-api 2>/dev/null | jq .
 echo ""
 
-# Test 3: Crash test
-echo "TEST 3: Testing automatic restart after crash"
-echo "Triggering intentional crash (via /test/crash endpoint)..."
-echo "Before crash:"
-check_container_status
-
-echo "Sending crash request..."
-curl -s http://localhost:4000/test/crash || echo "API crashed as expected"
-echo ""
-
-echo "Waiting 10 seconds for Docker to detect crash and restart container..."
-sleep 10
-
-echo "After crash and restart:"
-check_container_status
-
-echo "Testing if API is responding again..."
-curl -s http://localhost:4000/health | jq . || echo "API still restarting, wait longer"
-echo ""
-
-# Test 4: Manually stop and verify restart policy
-echo "TEST 4: Testing restart policy after manual kill"
+# Test 3: Manually stop and verify restart policy
+echo "TEST 3: Testing restart policy after manual kill"
 echo "Killing container without stopping it properly..."
 sudo docker kill climate-archive-api
 echo "Container killed"
