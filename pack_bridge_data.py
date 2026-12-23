@@ -24,13 +24,16 @@ def read_simulation(folder):
     grid, values = None, {name: [] for name in VARIABLES}
     for field in FIELDS:
         with netCDF4.Dataset(folder / "climate" / f"{model}a.pdcl{field}.nc") as file:
+            # valid_max in the files is lower than some of their values, which would be masked
+            file.set_auto_mask(False)
             this_grid = (np.asarray(file["latitude"][:]), np.asarray(file["longitude"][:]))
             grid = grid or this_grid
             if not same_grid(grid, this_grid):
                 raise ValueError(f"{model}: the grid of {field} differs from the other months")
             for name, (original, _) in VARIABLES.items():
-                data = np.ma.filled(file[original][:].squeeze().astype("f4"), np.nan)
-                if data.shape != (grid[0].size, grid[1].size) or not np.isfinite(data).all():
+                data = file[original][:].squeeze().astype("f4")
+                # missing values are marked with 2e20
+                if data.shape != (grid[0].size, grid[1].size) or not (np.abs(data) < 1e10).all():
                     raise ValueError(f"{model}: {original} in {field} is incomplete")
                 values[name].append(data)
     return grid, {name: np.stack(fields) for name, fields in values.items()}

@@ -38,7 +38,10 @@ def write(path, lat, lon, fields):
             for dimension, size in zip(dimensions, values.shape):
                 if dimension not in file.dimensions:
                     file.createDimension(dimension, size)
-            file.createVariable(name, "f4", dimensions)[:] = values
+            variable = file.createVariable(name, "f4", dimensions)
+            variable[:] = values
+            # as in the original files, where the noted range is narrower than that of the data
+            variable.valid_min, variable.valid_max = np.percentile(values, [10, 90]).astype("f4")
 
 
 @pytest.fixture(scope="session")

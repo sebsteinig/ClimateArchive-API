@@ -83,6 +83,22 @@ def test_packing_stops_when_a_grid_differs(tmp_path):
     assert not (tmp_path / "packed.nc").exists()
 
 
+@pytest.mark.parametrize("missing", [2e20, np.nan])
+def test_packing_stops_when_a_value_is_missing(tmp_path, missing):
+    for field in FIELDS:
+        values = np.ones((1, 1, HADCM3_LAT.size, HADCM3_LON.size), "f4")
+        values[0, 0, 3, 4] = missing if field == "jun" else 1
+        write(
+            tmp_path / "aaaaa" / "climate" / f"aaaaaa.pdcl{field}.nc",
+            ("latitude", HADCM3_LAT),
+            ("longitude", HADCM3_LON),
+            {name: (("t", "z", "latitude", "longitude"), values) for name in ("temp_mm_1_5m", "precip_mm_srf")},
+        )
+
+    with pytest.raises(ValueError, match="aaaaa: temp_mm_1_5m in jun is incomplete"):
+        pack([tmp_path / "aaaaa"], tmp_path / "packed.nc")
+
+
 def test_the_packed_file_describes_itself(data_dir):
     with netCDF4.Dataset(data_dir / "bridge_hadcm3.nc") as file:
         assert list(file["model"][:]) == list(MODELS)
