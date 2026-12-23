@@ -85,11 +85,11 @@ def test_packing_stops_when_a_grid_differs(tmp_path):
 
 
 def test_open_files_need_little_memory(client):
-    # with the default of 16 MB or more for each variable, the workers ran out of memory
+    # with the default of 64 MB for each scenario file, the workers ran out of memory
     client.post("/get_ts_data_cmip", json={"model_id": "PI", "location": [17, -6], "variable": "tas", "frequency": "mm"})
 
-    for file in get_model_data.open_files.values():
-        assert file["tas"].get_var_chunk_cache()[0] <= 100_000
+    [file] = get_model_data.open_files.values()
+    assert file["tas"].get_var_chunk_cache()[0] <= 100_000
 
 
 @pytest.mark.parametrize("missing", [2e20, np.nan])

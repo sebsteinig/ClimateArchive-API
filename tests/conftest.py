@@ -28,7 +28,7 @@ def cmip_field(variable, times):
     return (200 + number if variable == "tas" else number * 1e-7).astype("f4")
 
 
-def write(path, lat, lon, fields):
+def write(path, lat, lon, fields, **storage):
     path.parent.mkdir(parents=True, exist_ok=True)
     with netCDF4.Dataset(path, "w") as file:
         for name, values in (lat, lon):
@@ -38,7 +38,7 @@ def write(path, lat, lon, fields):
             for dimension, size in zip(dimensions, values.shape):
                 if dimension not in file.dimensions:
                     file.createDimension(dimension, size)
-            variable = file.createVariable(name, "f4", dimensions)
+            variable = file.createVariable(name, "f4", dimensions, **storage)
             variable[:] = values
             # as in the original files, where the noted range is narrower than that of the data
             variable.valid_min, variable.valid_max = np.percentile(values, [10, 90]).astype("f4")
@@ -69,6 +69,7 @@ def data_dir(tmp_path_factory):
                 ("lat", CMIP_LAT),
                 ("lon", CMIP_LON),
                 {variable: (("time", "lat", "lon"), cmip_field(variable, times))},
+                chunksizes=(1, CMIP_LAT.size, CMIP_LON.size),  # as in the original files
             )
     return root
 
