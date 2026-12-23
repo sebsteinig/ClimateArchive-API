@@ -52,6 +52,14 @@ def test_deploy_publishes_the_api_on_localhost_only(run_script):
     assert "-p 127.0.0.1:4000:4000 " in docker_run_command(calls)
 
 
+def test_deploy_cannot_change_the_data_or_replace_the_health_check(run_script):
+    command = docker_run_command(run_script("deploy_api.sh", "abc1234")[1])
+
+    assert "-v /home/ubuntu/model_data:/data:ro " in command
+    # each image brings a health check that works with the programs it contains
+    assert "--health" not in command
+
+
 def test_deploy_starts_the_requested_image_version(run_script):
     _, calls = run_script("deploy_api.sh", "abc1234")
 

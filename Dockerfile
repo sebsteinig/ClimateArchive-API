@@ -1,50 +1,23 @@
-# Use an official Python runtime as a base image
-FROM python:3.9-slim
+FROM python:3.13-slim
 
-# Set environment variables
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PYTHONFAULTHANDLER=1 \
-    PIP_NO_CACHE_DIR=off \
-    PIP_DISABLE_PIP_VERSION_CHECK=on \
-    NETCDF_CACHE_SIZE=200 \
-    NETCDF_CACHE_TTL=2592000
+    PYTHONUNBUFFERED=1
 
-# Set the working directory in the container
 WORKDIR /app
 
-# Copy requirements first for better layer caching
-COPY requirements.txt /app/
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
-# Install any needed packages specified in requirements.txt
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    libc6-dev \
-    curl \
-    && pip install --no-cache-dir -r requirements.txt \
-    && apt-get purge -y --auto-remove gcc libc6-dev \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+COPY app.py get_model_data.py pack_bridge_data.py ./
 
-# Copy the application code
-COPY . /app/
-
-# Create a non-root user to run the application
-RUN adduser --disabled-password --gecos "" appuser && \
-    chown -R appuser:appuser /app
-
-# Switch to non-root user
+RUN adduser --disabled-password --gecos "" appuser
 USER appuser
 
-# Make port 4000 available to the world outside this container
 EXPOSE 4000
 
-# Set default memory limits if not provided at runtime
-ENV MEMORY_LIMIT=1g
-
-# Healthcheck to ensure the API is responding
+# also used by monitor_api_health.sh, which restarts the container
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-  CMD curl -f http://localhost:4000/health || exit 1
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:4000/health', timeout=5)"
 
-# Run app.py when the container launches
-CMD ["python", "app.py"]
+# netCDF files must not be read by two threads at once, so each worker is a process of its own
+CMD ["gunicorn", "--bind", "0.0.0.0:4000", "--workers", "4", "--worker-tmp-dir", "/dev/shm", "app:app"]
