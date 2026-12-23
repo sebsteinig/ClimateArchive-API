@@ -25,17 +25,8 @@ echo "Starting the container..."
 sudo docker run -d --name climate-archive-api \
   --restart always \
   -p 127.0.0.1:4000:4000 \
-  -v "${LOCAL_DATA_DIR}:/data" \
-  -e NETCDF_CACHE_SIZE=200 \
-  -e NETCDF_CACHE_TTL=2592000 \
-  -e API_DEBUG=false \
-  --memory="6g" \
-  --memory-reservation="2g" \
-  --health-cmd="curl -f http://localhost:4000/health || exit 1" \
-  --health-interval=30s \
-  --health-timeout=10s \
-  --health-retries=3 \
-  --health-start-period=10s \
+  -v "${LOCAL_DATA_DIR}:/data:ro" \
+  --memory="2g" \
   ${IMAGE_NAME}
 
 echo "Deployment complete. Container is running in the background."

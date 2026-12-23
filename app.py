@@ -1,195 +1,144 @@
-from flask import Flask, request, jsonify, make_response
-from flask_cors import CORS
-import os
+"""API of climatearchive.org: climate model data for single locations. See README.md for the routes."""
 import logging
+import math
 import time
+
 import psutil
-import json
+from flask import Flask, jsonify, request
+from werkzeug.exceptions import HTTPException
+
+import get_model_data as data
+
+MAX_LOCATIONS = 500
+VARIABLES = ("tas", "pr")
+FREQUENCIES = ("mm", "ym")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+logger = logging.getLogger("climate_api")
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 200_000
 
-# Import after app initialization
-from get_model_data import extract_annual_data_UM, extract_ts_data_cmip, logger
 
-# Memory monitoring
-def check_memory_usage():
-    # Get memory usage details
-    memory = psutil.virtual_memory()
-    memory_percent = memory.percent
-    memory_used_mb = memory.used / (1024 * 1024)  # Convert to MB
-    memory_total_mb = memory.total / (1024 * 1024)  # Convert to MB
-    memory_available_mb = memory.available / (1024 * 1024)  # Convert to MB
-    
-    return {
-        'percent': memory_percent,
-        'used_mb': round(memory_used_mb, 2),
-        'total_mb': round(memory_total_mb, 2),
-        'available_mb': round(memory_available_mb, 2)
-    }
+class BadRequest(Exception):
+    """The request cannot be answered. The message is sent to the user."""
 
-# Configure request logging
+
+@app.errorhandler(BadRequest)
+def bad_request(error):
+    return jsonify({"error": str(error)}), 400
+
+
+@app.errorhandler(Exception)
+def server_error(error):
+    if isinstance(error, HTTPException):
+        return jsonify({"error": error.description}), error.code
+    # details such as file paths belong in the log only
+    logger.exception("Request to %s failed", request.path)
+    return jsonify({"error": "The data could not be read"}), 500
+
+
 @app.before_request
-def before_request():
+def refuse_when_out_of_memory():
     request.start_time = time.time()
-    
-    # Check memory usage before processing request
-    memory_info = check_memory_usage()
-    
-    # Log simplified request information (path and method only)
-    logger.info(f"Request received: {request.method} {request.path}")
-    logger.info(f"Memory usage before request: {memory_info['percent']}% (Used: {memory_info['used_mb']} MB, Available: {memory_info['available_mb']} MB of {memory_info['total_mb']} MB total)")
-    
-    # If memory usage is critical, return a 503 Service Unavailable
-    if memory_info['percent'] > 95:  # 95% threshold
-        logger.error(f"Critical memory usage: {memory_info['percent']}% (Used: {memory_info['used_mb']} MB, Available: {memory_info['available_mb']} MB) - Rejecting request")
-        return jsonify({
-            'error': 'Server is under heavy load, please try again later',
-            'status': 'overloaded'
-        }), 503
+    if psutil.virtual_memory().percent > 95:
+        logger.error("Memory almost full, request refused")
+        return jsonify({"error": "Server is under heavy load, please try again later", "status": "overloaded"}), 503
+
 
 @app.after_request
-def after_request(response):
-    if hasattr(request, 'start_time'):
-        duration = time.time() - request.start_time
-        memory_info = check_memory_usage()
-        logger.info(f"Request to {request.path} completed in {duration:.2f}s - Status: {response.status_code}")
-        logger.info(f"Memory usage after request: {memory_info['percent']}% (Used: {memory_info['used_mb']} MB, Available: {memory_info['available_mb']} MB)")
-    
-    # Let Flask-CORS handle the CORS headers - don't add them manually
-    # as that can cause conflicts
+def log_request(response):
+    if request.path != "/health":
+        logger.info("%s %s %s in %.3f s", request.method, request.path, response.status_code, time.time() - request.start_time)
     return response
 
-# Health check endpoint with memory stats
-@app.route('/health', methods=['GET'])
-def health_check():
-    memory_info = check_memory_usage()
-    status = 'healthy' if memory_info['percent'] < 80 else 'degraded'
-    
+
+#########################################################################################
+# Checks of the input
+#########################################################################################
+
+def read_request(*keys):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not all(key in body for key in keys):
+        raise BadRequest(f"The request must be JSON with these keys: {', '.join(keys)}")
+    return [body[key] for key in keys]
+
+
+def one_of(options, value, name):
+    if not isinstance(value, str) or value not in options:
+        raise BadRequest(f"Unknown {name}. Supported are: {', '.join(options)}")
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def check_location(location):
+    if not isinstance(location, list) or len(location) != 2 or not all(map(is_number, location)):
+        raise BadRequest("A location must be a list of two numbers: latitude and longitude")
+    lat, lon = location
+    if abs(lat) > 90 or abs(lon) > 360:
+        raise BadRequest(f"There is no location with latitude {lat} and longitude {lon}")
+
+
+def check_simulations(model_ids, locations):
+    if not isinstance(model_ids, list) or not isinstance(locations, list) or len(model_ids) != len(locations):
+        raise BadRequest("model_ids and locations must be lists of the same length")
+    if not 0 < len(model_ids) <= MAX_LOCATIONS:
+        raise BadRequest(f"model_ids and locations must have between 1 and {MAX_LOCATIONS} entries")
+    for location in locations:
+        check_location(location)
+    for model in model_ids:
+        if not isinstance(model, str) or model not in data.simulations():
+            raise BadRequest(f"Unknown model_id: {str(model)[:50]}")
+
+
+#########################################################################################
+# Routes
+#########################################################################################
+
+@app.get("/health")
+def health():
+    memory = psutil.virtual_memory()
+    megabytes = 1024 * 1024
     return jsonify({
-        'status': status,
-        'memory': {
-            'percent': memory_info['percent'],
-            'used_mb': memory_info['used_mb'],
-            'total_mb': memory_info['total_mb'],
-            'available_mb': memory_info['available_mb']
+        "status": "healthy" if memory.percent < 80 else "degraded",
+        "memory": {
+            "percent": memory.percent,
+            "used_mb": round(memory.used / megabytes, 2),
+            "total_mb": round(memory.total / megabytes, 2),
+            "available_mb": round(memory.available / megabytes, 2),
         },
-        'timestamp': time.time(),
-        'api_version': '1.0.0'
+        "timestamp": time.time(),
+        "api_version": "2.0.0",
     })
 
-#########################################################################################
-# BRIDGE annual mean climatology
-#########################################################################################
 
-@app.route('/get_mean_data_bridge', methods=['POST', 'OPTIONS'])
+@app.post("/get_monthly_data")
+def get_monthly_data():
+    model_ids, locations = read_request("model_ids", "locations")
+    check_simulations(model_ids, locations)
+    return jsonify(data.monthly_data(model_ids, locations))
+
+
+@app.post("/get_mean_data_bridge")
 def get_mean_data_bridge():
-    if request.method == 'OPTIONS':
-        response = make_response()
-        response.status_code = 200
-        return response
-    
-    data = request.json
+    model_ids, locations, variable = read_request("model_ids", "locations", "variable")
+    one_of(VARIABLES, variable, "variable")
+    check_simulations(model_ids, locations)
+    return jsonify(data.annual_data(model_ids, locations, variable))
 
-    # check that the request contains the expected keys
-    if not all(key in data for key in ['model_ids', 'locations', 'variable']):
-        return jsonify({'error': 'Missing data. Expected keys are: model_ids, locations and variable'}), 400
 
-    model_ids = data['model_ids']
-    locations = data['locations']
-    variable = data['variable']
-
-    # check for correct API call
-    # validate model_ids and locations
-    if not isinstance(model_ids, list) or not all(isinstance(id, str) for id in model_ids):
-        return jsonify({'error': 'model_ids should be a list of strings'}), 400
-    if not isinstance(locations, list) or not all(isinstance(loc, (list, tuple)) and len(loc) == 2 for loc in locations):
-        return jsonify({'error': 'locations should be a list of tuples'}), 400
-
-    # check if the length of model_ids and locations is the same
-    if len(model_ids) != len(locations):
-        return jsonify({'error': 'model_ids and locations must have the same length'}), 400
-
-    # validate variable: should be a string
-    if not isinstance(variable, str):
-        return jsonify({'error': 'variable should be a string'}), 400
-    
-    # validate that known variable was requested
-    if variable not in ['tas', 'pr']:
-        return jsonify({'error': f'Unknown variable: {variable}. Currently supported variables are: tas and pr'}), 400
-
-    # try to extract the data
-    try:
-        results = extract_annual_data_UM(model_ids, locations, variable)
-        return jsonify(results)
-    except ValueError as ve:
-        logger.warning(f"Bad request: {str(ve)}")
-        return jsonify({'error': str(ve)}), 400  # Bad request
-    except RuntimeError as re:
-        logger.error(f"Server error: {str(re)}")
-        return jsonify({'error': str(re)}), 500  # Internal server error
-
-#########################################################################################
-# CMIP6 monthly or annual mean scenario timeseries
-#########################################################################################
-    
-@app.route('/get_ts_data_cmip', methods=['POST', 'OPTIONS'])
+@app.post("/get_ts_data_cmip")
 def get_ts_data_cmip():
-    if request.method == 'OPTIONS':
-        response = make_response()
-        response.status_code = 200
-        return response
-    
-    data = request.json
+    model_id, location, variable, frequency = read_request("model_id", "location", "variable", "frequency")
+    one_of(data.SCENARIOS, model_id, "model_id")
+    one_of(VARIABLES, variable, "variable")
+    one_of(FREQUENCIES, frequency, "frequency")
+    check_location(location)
+    return jsonify(data.scenario_data(model_id, location, variable, frequency))
 
-    # check that the request contains the expected keys
-    if not all(key in data for key in ['model_id', 'location', 'variable', 'frequency']):
-        return jsonify({'error': 'Missing data. Expected keys are: model_id, location, variable and frequency/'}), 400
 
-    model_id = data['model_id']
-    location = data['location']
-    variable = data['variable']
-    frequency = data['frequency']
-
-    # check for correct API call
-    # validate model_ids, locations and variable
-    if not isinstance(model_id, str):
-        return jsonify({'error': 'model_id should be a single string'}), 400
-    if not isinstance(location, list) or not len(location) == 2:
-        return jsonify({'error': 'location should be a list of length 2'}), 400
-    if not isinstance(variable, str):
-        return jsonify({'error': 'variable should be a string'}), 400
-    if not isinstance(frequency, str):
-        return jsonify({'error': 'frequency should be a string'}), 400
-
-    # validate that known model ID was requested
-    if model_id not in ['ssp126', 'ssp245', 'ssp370', 'ssp585', 'PI']:
-        return jsonify({'error': f'Unknown model_id: {model_id}. Currently supported model_ids are: ssp126, ssp245, ssp370 and ssp585'}), 400    
-    # validate that known variable was requested
-    if variable not in ['tas', 'pr']:
-        return jsonify({'error': f'Unknown variable: {variable}. Currently supported variables are: tas and pr'}), 400
-    # validate that known time frequency was requested
-    if frequency not in ['mm', 'ym']:
-        return jsonify({'error': f'Unknown time frequency: {frequency}. Currently supported samplings are: mm and ym'}), 400
-
-    # try to extract the data
-    try:
-        results = extract_ts_data_cmip(model_id, location, variable, frequency)
-        return jsonify(results)
-    except ValueError as ve:
-        logger.warning(f"Bad request: {str(ve)}")
-        return jsonify({'error': str(ve)}), 400  # Bad request
-    except RuntimeError as re:
-        logger.error(f"Server error: {str(re)}")
-        return jsonify({'error': str(re)}), 500  # Internal server error
-
-if __name__ == '__main__':
-    host = os.environ.get('API_HOST', '0.0.0.0')
-    port = int(os.environ.get('API_PORT', 4000))
-    debug = os.environ.get('API_DEBUG', 'False').lower() == 'true'
-    
-    # Log system resources at startup
-    memory_info = check_memory_usage()
-    logger.info(f"Starting ClimateArchive API on {host}:{port} (debug={debug})")
-    logger.info(f"Initial memory usage: {memory_info['percent']}% (Used: {memory_info['used_mb']} MB, Available: {memory_info['available_mb']} MB of {memory_info['total_mb']} MB total)")
-    
-    app.run(host=host, port=port, debug=debug)
+if __name__ == "__main__":
+    # for development only, the container runs gunicorn
+    app.run(port=4000, debug=True)

@@ -1,156 +1,106 @@
-import xarray as xr
-import logging
+"""Read values of single grid cells from the model data.
+
+The data live outside the container, which has them mounted as DATA_DIR:
+
+    bridge_hadcm3.nc    all HadCM3 simulations, made with pack_bridge_data.py
+    cmip6/*.nc          CMIP6 multi-model means
+"""
 import os
-import time
 from functools import lru_cache
+from pathlib import Path
 
-# the actual model data (netcdf files) live outside the Docker container
-# when starting the container, we map the directory containing the model data
-# as a volume to '/data' inside the container
-data_dir = '/data'
+import netCDF4
+import numpy as np
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
-)
-logger = logging.getLogger('climate_api')
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 
-# Define cache for netCDF files
-# This dramatically reduces file I/O for frequently accessed files
-CACHE_SIZE = int(os.environ.get('NETCDF_CACHE_SIZE', 200))  # Increased from 50 to 200 files
-CACHE_TTL = int(os.environ.get('NETCDF_CACHE_TTL', 2592000))  # Increased from 3600s (1 hour) to 2592000s (30 days)
+HADCM3 = "bridge_hadcm3.nc"
+SCENARIOS = ("ssp126", "ssp245", "ssp370", "ssp585", "PI")
+# decimal places of the monthly route; dry places need more for changes in percent
+DECIMALS = {"tas": 2, "pr": 4}
 
-# Cache for opened netCDF datasets
-file_cache = {}
-cache_timestamps = {}
 
-def get_cached_dataset(file_path):
-    """Get dataset from cache or open and cache it"""
-    current_time = time.time()
-    
-    # Clear expired entries from cache
-    expired_files = [f for f, t in cache_timestamps.items() if current_time - t > CACHE_TTL]
-    for f in expired_files:
-        if f in file_cache:
-            file_cache[f].close()  # Properly close xarray datasets
-            del file_cache[f]
-        if f in cache_timestamps:
-            del cache_timestamps[f]
-            
-    # If cache is too large, remove oldest entries
-    if len(file_cache) >= CACHE_SIZE and file_path not in file_cache:
-        oldest_file = min(cache_timestamps, key=cache_timestamps.get, default=None)
-        if oldest_file:
-            file_cache[oldest_file].close()
-            del file_cache[oldest_file]
-            del cache_timestamps[oldest_file]
-    
-    # Return cached dataset or open new one
-    if file_path in file_cache:
-        logger.info(f"Cache hit for {file_path}")
-        cache_timestamps[file_path] = current_time  # Update timestamp
-        return file_cache[file_path]
-    else:
-        logger.info(f"Cache miss for {file_path}, loading from disk")
-        try:
-            dataset = xr.open_dataset(file_path, decode_times=False)
-            file_cache[file_path] = dataset
-            cache_timestamps[file_path] = current_time
-            return dataset
-        except Exception as e:
-            logger.error(f"Error loading dataset {file_path}: {str(e)}")
-            raise
+# Read only the requested cell. By default, the library loads and keeps the maps of all time steps,
+# which is slower and needs more than 500 MB per process.
+netCDF4.set_chunk_cache(size=1000)
 
-# define the mapping of user input variable names to dataset variable names
-variable_name_mapping_UM = {
-    'tas': 'temp_mm_1_5m',
-    'pr': 'precip_mm_srf'
-}
+# Files stay open until the process ends. Do not limit the size of this cache: on Linux, the
+# netCDF library crashes the process when Python itself closes a file that is no longer used.
+open_files = {}
 
-def extract_annual_data_UM(model_ids, locations, user_variable):
+
+def open_file(name):
+    if name not in open_files:
+        file = netCDF4.Dataset(DATA_DIR / name)
+        file.set_auto_mask(False)
+        open_files[name] = file
+    return open_files[name]
+
+
+def close_files():
+    for name in list(open_files):
+        open_files.pop(name).close()
+    simulations.cache_clear()
+    grid.cache_clear()
+
+
+@lru_cache(maxsize=None)
+def grid(name):
+    file = open_file(name)
+    return file["lat"][:].astype(float), file["lon"][:].astype(float)
+
+
+@lru_cache(maxsize=None)
+def simulations():
+    """Position of each HadCM3 simulation in the packed file"""
+    return {model: number for number, model in enumerate(open_file(HADCM3)["model"][:])}
+
+
+def nearest_cell(name, lat, lon):
+    lats, lons = grid(name)
+    distance = np.abs(lats - lat)
+    # halfway between two rows: use the northern one
+    row = max(np.flatnonzero(distance == distance.min()), key=lambda i: lats[i])
+    # the grid starts at Greenwich, so the first column is also the neighbour of the last one
+    column = np.argmin(np.abs((lons - lon + 180) % 360 - 180))
+    return row, column
+
+
+def convert(values, variable, decimals):
+    """From K to degrees Celsius, or from kg/m2/s to mm/day"""
+    values = values.astype(float)
+    values = values - 273.15 if variable == "tas" else values * 86400
+    return [round(value, decimals) for value in values.tolist()]
+
+
+def monthly_data(model_ids, locations):
+    """Annual and monthly means of both variables, for each pair of simulation and location"""
+    file = open_file(HADCM3)
     results = []
-    # translate user variable name to UM variable name
-    variable = variable_name_mapping_UM.get(user_variable)
-    
-    start_time = time.time()
-    for model_id, (lat, lon) in zip(model_ids, locations):
-        try:
-            file_path = f'{data_dir}/bridge_hadcm3/{model_id}/climate/{model_id}a.pdclann.nc'
-            # Use cached dataset instead of opening fresh each time
-            ds = get_cached_dataset(file_path)
-            
-            # convert longitude from -180 to 180 to 0 to 360
-            lon = (lon + 360) % 360
-            # Extract data for the specified location
-            data = ds[variable].sel(latitude=lat, longitude=lon, method='nearest').squeeze().values.tolist()
-
-            if variable == 'temp_mm_1_5m':
-                # Convert from Kelvin to Celsius
-                data = round(data - 273.15, 2) 
-            elif variable == 'precip_mm_srf':
-                # Convert from kg/m^2/s to mm/day
-                data = round(data * 86400, 2)
-                
-            results.append(data)
-
-        except FileNotFoundError:
-            logger.error(f"File not found: {file_path}")
-            raise ValueError(f"File not found for model_id: {model_id}")
-        except KeyError:
-            logger.error(f"Variable '{variable}' not found in dataset for model_id: {model_id}")
-            raise ValueError(f"Variable '{variable}' not found in dataset for model_id: {model_id}")
-        except Exception as e:
-            logger.error(f"Error processing data for model_id {model_id}: {str(e)}")
-            raise RuntimeError(f"Error processing data for model_id {model_id}: {str(e)}")
-    
-    logger.info(f"Processed {len(model_ids)} models in {time.time() - start_time:.2f} seconds")
+    for model, (lat, lon) in zip(model_ids, locations):
+        cell = (simulations()[model], *nearest_cell(HADCM3, lat, lon))
+        result = {}
+        for variable, decimals in DECIMALS.items():
+            annual, *monthly = convert(file[variable][cell], variable, decimals)
+            result[variable] = {"annual": annual, "monthly": monthly}
+        results.append(result)
     return results
 
-def extract_ts_data_cmip(model_id, location, user_variable, frequency):
-    # standard CMIP6 variable names
-    variable = user_variable
-    if model_id == 'PI':
-        time_period = 'mean.1850-1900'
-    else:
-        time_period = 'runmean.2000-2100'
 
-    start_time = time.time()
-    try:
-        # Determine file path based on frequency
-        if (frequency == 'mm'):
-            file_path = f'{data_dir}/cmip6/{variable}_mon_mod_{model_id}_192_ave.{time_period}.mm.nc'
-        elif (frequency == 'ym'):
-            file_path = f'{data_dir}/cmip6/{variable}_mon_mod_{model_id}_192_ave.{time_period}.ym.nc'
-        
-        # Use cached dataset
-        ds = get_cached_dataset(file_path)
+def annual_data(model_ids, locations, variable):
+    """Annual mean for each pair of simulation and location"""
+    file = open_file(HADCM3)
+    values = [
+        file[variable][(simulations()[model], *nearest_cell(HADCM3, lat, lon), 0)]
+        for model, (lat, lon) in zip(model_ids, locations)
+    ]
+    return convert(np.array(values), variable, 2)
 
-        lat = location[0]
-        lon = location[1]
-        # convert longitude from -180 to 180 to 0 to 360
-        lon = (lon + 360) % 360
 
-        # Extract data for the specified location
-        data = ds[variable].sel(lat=lat, lon=lon, method='nearest').squeeze().values.tolist()
-
-        if variable == 'tas':
-            # Convert from Kelvin to Celsius for each element in the list
-            data = [round(datum - 273.15, 2) for datum in data]
-        elif variable == 'pr':
-            # Convert from kg/m^2/s to mm/day for each element in the list
-            data = [round(datum * 86400, 2) for datum in data]
-    
-    except FileNotFoundError:
-        logger.error(f"File not found: {file_path}")
-        raise ValueError(f"File not found for model_id: {model_id}")
-    except KeyError:
-        logger.error(f"Variable '{variable}' not found in dataset for model_id: {model_id}")
-        raise ValueError(f"Variable '{variable}' not found in dataset for model_id: {model_id}")
-    except Exception as e:
-        logger.error(f"Error processing data for model_id {model_id}: {str(e)}")
-        raise RuntimeError(f"Error processing data for model_id {model_id}: {str(e)}")
-    
-    logger.info(f"Processed CMIP model {model_id} in {time.time() - start_time:.2f} seconds")
-    return data
+def scenario_data(model_id, location, variable, frequency):
+    """Time series of a CMIP6 scenario: 20-year means that end in each of the years 2000 to 2100.
+    'PI' is the mean of 1850 to 1900."""
+    period = "mean.1850-1900" if model_id == "PI" else "runmean.2000-2100"
+    name = f"cmip6/{variable}_mon_mod_{model_id}_192_ave.{period}.{frequency}.nc"
+    row, column = nearest_cell(name, *location)
+    return convert(open_file(name)[variable][:, row, column], variable, 2)
